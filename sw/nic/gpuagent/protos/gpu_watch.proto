@@ -197,6 +197,13 @@ enum GPUWatchAttrId {
   GPU_WATCH_ATTR_ID_PCIE_MAX_SPEED                                 = 138;
   // accumulated GPU energy in uJ; number matches the exporter wire enum
   GPU_WATCH_ATTR_ID_ENERGY_CONSUMED                                = 139;
+  // UBB (node) power in Watts, MI350X+; partition 0 only, N/A elsewhere;
+  // number matches the exporter wire enum
+  GPU_WATCH_ATTR_ID_UBB_POWER                                      = 140;
+  // PMFW attached gpu_metrics timestamp, in ns
+  GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP                             = 141;
+  // gpu_metrics system clock counter, in ns
+  GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER                           = 142;
 }
 
 // one element of an array-valued (indexed) watch attribute
@@ -241,28 +248,39 @@ message GPUWatchAttrs {
 // associated configuration
 message GPUWatchSpec {
   // uuid identifying the GPU watch object
-  bytes                   Id             = 1 [(gogoproto.moretags) = "meta:mandatory,immutable"];
+  bytes                   Id                = 1
+                          [(gogoproto.moretags) = "meta:mandatory,immutable"];
   // list of GPUs to monitor
   // NOTE:
   // atleast one GPU must be specified
-  repeated bytes          GPU            = 2;
+  repeated bytes          GPU               = 2;
   // list of GPU attributes to monitor
   // NOTE:
   // atleast one GPU watch attribute must be specified
-  repeated GPUWatchAttrId Attribute      = 3;
-  // sampling period in seconds for fast moving attributes (clocks,
-  // temperatures, power, utilization), also the subscriber notify period.
-  // 0 selects the default
-  uint32                  FastPeriodSecs = 4;
-  // sampling period in seconds for slow moving attributes (ECC and XGMI
-  // counters). must be >= FastPeriodSecs. 0 selects the default
-  uint32                  SlowPeriodSecs = 5;
+  repeated GPUWatchAttrId Attribute         = 3;
+  // polling period in milliseconds, default 1000 (0 selects it); allowed
+  // values are 1, 10, 100, or a multiple of 1000 up to 60000. one period for
+  // all watches: a create with another period than the existing watches is
+  // rejected. only the power family (power, energy, voltages, power/thermal
+  // residency, firmware timestamp, system clock counter) is polled below
+  // 1000 ms, streamed as partial GPUWatch frames (Spec carries only Id);
+  // other attributes refresh every max(period, 1000 ms), ECC and XGMI
+  // counters every max(period, 5 s)
+  uint32                  FastPollingPeriod = 4;
 }
 
 // operational state of the GPUWatch object
 message GPUWatchStatus {
   // number of subscribers of the GPU watch object
   uint32 NumSubscribers = 1;
+  // cumulative count of power samples this receiver missed, to detect gaps
+  // in the sub-second power stream:
+  // - ticks the power sampler skipped because a read overran the next
+  //   deadline (since gpuagent start, shared by all watches)
+  // - in a subscribed stream, plus frames dropped because this subscriber
+  //   did not keep up
+  // never decreases within a subscription
+  uint64 MissedTicks    = 2;
 }
 
 // list of stats being watched
@@ -272,6 +290,11 @@ message GPUWatchStats {
 }
 
 // GPUWatch captures the config, operational status and stats of GPUWatch object
+// NOTE:
+// a full frame carries Spec with the watch's attribute list and the latest
+// value of every requested attribute. a partial (power) frame carries only
+// Spec.Id and the power attributes of the watch's GPUs refreshed in that
+// tick; attributes absent from a frame keep their previous value
 message GPUWatch {
   // GPUWatch config specification
   GPUWatchSpec   Spec   = 1;

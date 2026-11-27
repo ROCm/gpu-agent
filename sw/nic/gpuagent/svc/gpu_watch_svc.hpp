@@ -131,20 +131,41 @@ aga_svc_gpu_watch_get (const GPUWatchGetRequest *proto_req,
 
 sdk_ret_t
 aga_svc_gpu_watch_subscribe_write_cb (const aga_gpu_watch_info_t *info,
-                                      void *ctxt)
+                                      uint64_t missed, void *ctxt)
 {
     bool rv;
     GPUWatch proto_rsp;
     aga_gpu_watch_client_ctxt_t *client_ctxt;
 
     client_ctxt = (aga_gpu_watch_client_ctxt_t *)ctxt;
-    aga_gpu_watch_info_to_proto(&proto_rsp, info);
+    aga_gpu_watch_full_frame_to_proto(&proto_rsp, info, missed);
     // try to write to the client stream
     rv =
         ((grpc::ServerWriter<GPUWatch> *)client_ctxt->stream)->Write(proto_rsp);
     if (unlikely(rv == false)) {
         AGA_TRACE_ERR("Failed to notify gpu watch {} to client {}",
                       info->spec.key.str(), client_ctxt->client.c_str());
+        return SDK_RET_ERR;
+    }
+    return SDK_RET_OK;
+}
+
+sdk_ret_t
+aga_svc_gpu_watch_subscribe_write_power_cb (
+    const aga_gpu_watch_power_frame_t *frame, uint64_t missed, void *ctxt)
+{
+    bool rv;
+    GPUWatch proto_rsp;
+    aga_gpu_watch_client_ctxt_t *client_ctxt;
+
+    client_ctxt = (aga_gpu_watch_client_ctxt_t *)ctxt;
+    aga_gpu_watch_power_frame_to_proto(&proto_rsp, frame, missed);
+    // try to write to the client stream
+    rv =
+        ((grpc::ServerWriter<GPUWatch> *)client_ctxt->stream)->Write(proto_rsp);
+    if (unlikely(rv == false)) {
+        AGA_TRACE_ERR("Failed to send gpu watch {} power frame to client {}",
+                      frame->watch_key.str(), client_ctxt->client.c_str());
         return SDK_RET_ERR;
     }
     return SDK_RET_OK;
@@ -183,12 +204,11 @@ aga_svc_gpu_watch_subscribe(ServerContext* context,
     }
     req.num_gpu_watch_ids = proto_req->id_size();
     req.write_cb = aga_svc_gpu_watch_subscribe_write_cb;
+    req.write_power_cb = aga_svc_gpu_watch_subscribe_write_power_cb;
     strncpy(req.client, context->peer().c_str(), AGA_MAX_GPU_WATCH_CLIENT_STR);
     req.client[AGA_MAX_GPU_WATCH_CLIENT_STR] = '\0';
     req.stream = stream;
-    aga_gpu_watch_subscribe(&req);
-
-    return SDK_RET_OK;
+    return aga_gpu_watch_subscribe(&req);
 }
 
 #endif    // __AGA_SVC_GPU_WATCH_SVC_HPP__

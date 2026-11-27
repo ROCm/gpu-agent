@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <vector>
 #include <memory>
+#include <unordered_set>
 extern "C" {
 #include "nic/third-party/rocm/amd_smi_lib/include/amd_smi/amdsmi.h"
 }
@@ -71,9 +72,8 @@ namespace event = sdk::event_thread;
 
 namespace aga {
 
-/// energy counter resolution (uJ/count), defined in smi_api.cc (namespace aga);
-/// the watcher reuses it to scale energy_accumulator like GPUGet
-extern float g_energy_counter_resolution;
+/// true for partition 0 GPU handles with UBB node power, see smi_api.cc
+bool smi_gpu_ubb_power_supported(aga_gpu_handle_t gpu_handle);
 
 /// global singleton smi state class instance
 smi_state g_smi_state;
@@ -81,7 +81,8 @@ smi_state g_smi_state;
 sdk_ret_t
 smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                amdsmi_processor_handle gpu_handle,
-               aga_gpu_watch_db_t *watch_db, bool refresh_slow) {
+               aga_gpu_watch_db_t *watch_db,
+               const gpu_watch_tick_plan_t *plan) {
     double time_sec;
     uint64_t mem64 = 0;
     uint64_t counter_key;
@@ -96,6 +97,7 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
     bool ecc_read_succeeded = false;
     uint64_t pcie_tx = 0, pcie_rx = 0;
     uint64_t total_deferred_count = 0;
+    bool refresh_slow = plan->slow_due;
     bool violation_get_succeeded = false;
     amdsmi_pcie_info_t pcie_info = { 0 };
     uint64_t total_correctable_count = 0;
@@ -108,12 +110,12 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
     amdsmi_counter_value_t counter_value = { 0 };
     amdsmi_violation_status_t violation_status = {};
 
-    // seed slow tier fields (ECC/XGMI/violation counters, clocks, memory) from
-    // the last slow sample so they carry forward on ticks that skip the slow
-    // reads, then reset fast tier fields to NA so a failed read this tick is
-    // reported not-applicable rather than as a stale carried-forward value
-    watch_db->watch_info[gpu_id] = slow_cache_[gpu_id];
+    // seed from the watch record so tiers not due carry forward, then reset
+    // the tiers read here to NA so a failed read is not reported stale
+    watch_db->watch_info[gpu_id] = watch_rec_[gpu_id];
     aga_gpu_watch_reset_fast_fields(&watch_db->watch_info[gpu_id]);
+    // smi-power is the only POWER tier reader
+    smi_watch_power_fill(gpu_id, &watch_db->watch_info[gpu_id]);
 
     // get GPU metrics, which can be used to bulk fill a few fields
     amdsmi_ret = amdsmi_get_gpu_metrics_info(gpu_handle, &gpu_metrics);
@@ -121,7 +123,6 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         // mark bulk get as succeeded
         bulk_get_succeeded = true;
     }
-
     // get correctable and uncorrectable total error count beforehand
     // ECC is slow tier, so the per block reads are skipped entirely on fast
     // only ticks and the seeded values stand
@@ -295,8 +296,7 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         }
     }
 
-    // violations are slow tier; fetch the status once per slow refresh so all
-    // violation attrs below fill from a single call rather than one call each
+    // violation percentages and per-XCC counters: one call per slow refresh
     if (refresh_slow) {
         amdsmi_ret = amdsmi_get_violation_status(gpu_handle, &violation_status);
         if (amdsmi_ret == AMDSMI_STATUS_SUCCESS) {
@@ -364,6 +364,21 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         uint32_t global_idx = 0, cc = 0;
         amdsmi_clk_info_t clk_info = {};
         amdsmi_frequencies_t soc_freq = {};
+        uint64_t lo = UINT64_MAX, hi = UINT64_MAX;
+        struct { amdsmi_clk_type_t t; uint32_t ctype; } tail_clocks[] = {
+            { AMDSMI_CLK_TYPE_DF,   AGA_GPU_CLOCK_TYPE_FABRIC },
+            { AMDSMI_CLK_TYPE_DCEF, AGA_GPU_CLOCK_TYPE_DCE },
+            { AMDSMI_CLK_TYPE_PCIE, AGA_GPU_CLOCK_TYPE_PCIE },
+        };
+        auto clk_lo_hi = [&](amdsmi_clk_type_t t, uint64_t *lo, uint64_t *hi) {
+            clk_info = {};
+            *lo = *hi = UINT64_MAX;
+            if (amdsmi_get_clock_info(gpu_handle, t, &clk_info) ==
+                    AMDSMI_STATUS_SUCCESS) {
+                *lo = clk_info.min_clk;
+                *hi = clk_info.max_clk;
+            }
+        };
         auto store_clock = [&](uint32_t ctype, uint64_t cur, uint64_t lo,
                                uint64_t hi) {
             if (((cur != UINT64_MAX) || (lo != UINT64_MAX) ||
@@ -377,16 +392,7 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
             }
             global_idx++;
         };
-        auto clk_lo_hi = [&](amdsmi_clk_type_t t, uint64_t *lo, uint64_t *hi) {
-            clk_info = {};
-            *lo = *hi = UINT64_MAX;
-            if (amdsmi_get_clock_info(gpu_handle, t, &clk_info) ==
-                    AMDSMI_STATUS_SUCCESS) {
-                *lo = clk_info.min_clk;
-                *hi = clk_info.max_clk;
-            }
-        };
-        uint64_t lo = UINT64_MAX, hi = UINT64_MAX;
+
         // gfx -> SYSTEM
         clk_lo_hi(AMDSMI_CLK_TYPE_GFX, &lo, &hi);
         for (uint32_t i = 0; i < AMDSMI_MAX_NUM_GFX_CLKS; i++) {
@@ -427,22 +433,19 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         // fabric (DF), DCE, PCIe clocks: single instance each, current from
         // the freq table, added only when the current freq is applicable (the
         // pull path advances the clock index only on add for these types)
-        struct { amdsmi_clk_type_t t; uint32_t ctype; } tail_clocks[] = {
-            { AMDSMI_CLK_TYPE_DF,   AGA_GPU_CLOCK_TYPE_FABRIC },
-            { AMDSMI_CLK_TYPE_DCEF, AGA_GPU_CLOCK_TYPE_DCE },
-            { AMDSMI_CLK_TYPE_PCIE, AGA_GPU_CLOCK_TYPE_PCIE },
-        };
         for (auto &tc : tail_clocks) {
+            uint64_t cur;
+            uint32_t tlo = 0, thi = 0;
             amdsmi_frequencies_t tf = {};
+
             if (amdsmi_get_clk_freq(gpu_handle, tc.t, &tf) !=
                     AMDSMI_STATUS_SUCCESS) {
                 continue;
             }
-            uint64_t cur = current_frequency_hz(&tf);
+            cur = current_frequency_hz(&tf);
             if (cur == UINT32_MAX) {
                 continue;
             }
-            uint32_t tlo = 0, thi = 0;
             find_low_high_frequency(&tf, &tlo, &thi);
             store_clock(tc.ctype, cur / 1000000, tlo, thi);
         }
@@ -455,6 +458,10 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         // falling through would clobber them with this tick's zeroed locals
         if (!refresh_slow &&
             (g_watch_field_list[i].tier == GPU_WATCH_TIER_SLOW)) {
+            continue;
+        }
+        // the power tier comes from the smi-power record
+        if (g_watch_field_list[i].tier == GPU_WATCH_TIER_POWER) {
             continue;
         }
         switch (g_watch_field_list[i].id) {
@@ -623,40 +630,6 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                                         UINT64_MAX);
             }
             break;
-        case AGA_GPU_WATCH_ATTR_ID_GFX_VOLTAGE:
-            if (bulk_get_succeeded) {
-                watch_db->watch_info[gpu_id].gfx_voltage =
-                    AGA_WIDEN_UINT16_NA(gpu_metrics.voltage_gfx, UINT64_MAX);
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_SOC_VOLTAGE:
-            if (bulk_get_succeeded) {
-                watch_db->watch_info[gpu_id].soc_voltage =
-                    AGA_WIDEN_UINT16_NA(gpu_metrics.voltage_soc, UINT64_MAX);
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_MEM_VOLTAGE:
-            if (bulk_get_succeeded) {
-                watch_db->watch_info[gpu_id].mem_voltage =
-                    AGA_WIDEN_UINT16_NA(gpu_metrics.voltage_mem, UINT64_MAX);
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_ENERGY_CONSUMED:
-            // scale the raw accumulator by the counter resolution to uJ, mirroring
-            // smi_gpu_fill_stats; NA accumulator maps to the uint64 NA sentinel so
-            // the exporter drops it. Fall back to the default resolution if the
-            // GPUGet status path has not initialized the global yet.
-            if (bulk_get_succeeded) {
-                if (gpu_metrics.energy_accumulator == UINT64_MAX) {
-                    watch_db->watch_info[gpu_id].energy_consumed = UINT64_MAX;
-                } else {
-                    double energy_res = (g_energy_counter_resolution != 0.0) ?
-                        g_energy_counter_resolution : 15.3;
-                    watch_db->watch_info[gpu_id].energy_consumed = (uint64_t)
-                        ((double)gpu_metrics.energy_accumulator * energy_res);
-                }
-            }
-            break;
         case AGA_GPU_WATCH_ATTR_ID_PCIE_REPLAY_COUNT:
             if (bulk_get_succeeded) {
                 watch_db->watch_info[gpu_id].pcie_replay_count =
@@ -685,13 +658,6 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
             if (bulk_get_succeeded) {
                 watch_db->watch_info[gpu_id].pcie_nack_received_count =
                     gpu_metrics.pcie_nak_rcvd_count_acc;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_GPU_POWER_USAGE:
-            if (bulk_get_succeeded) {
-                watch_db->watch_info[gpu_id].gpu_power_usage =
-                    AGA_WIDEN_UINT16_NA(gpu_metrics.current_socket_power,
-                                        UINT64_MAX);
             }
             break;
         case AGA_GPU_WATCH_ATTR_ID_VRAM_MAX_BANDWIDTH:
@@ -840,42 +806,6 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                                             UINT64_MAX);
                 }
                 watch_db->watch_info[gpu_id].jpeg_busy_inst_count = n;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_VIOLATION_CURRENT_ACC_COUNTER:
-            if (violation_get_succeeded) {
-                watch_db->watch_info[gpu_id].viol_current_acc_counter =
-                    violation_status.acc_counter;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_VIOLATION_PROC_HOT_RESIDENCY_ACC:
-            if (violation_get_succeeded) {
-                watch_db->watch_info[gpu_id].viol_proc_hot_residency_acc =
-                    violation_status.acc_prochot_thrm;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_VIOLATION_PPT_RESIDENCY_ACC:
-            if (violation_get_succeeded) {
-                watch_db->watch_info[gpu_id].viol_ppt_residency_acc =
-                    violation_status.acc_ppt_pwr;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_VIOLATION_SOCKET_THERMAL_RESIDENCY_ACC:
-            if (violation_get_succeeded) {
-                watch_db->watch_info[gpu_id].viol_socket_thermal_residency_acc =
-                    violation_status.acc_socket_thrm;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_VIOLATION_VR_THERMAL_RESIDENCY_ACC:
-            if (violation_get_succeeded) {
-                watch_db->watch_info[gpu_id].viol_vr_thermal_residency_acc =
-                    violation_status.acc_vr_thrm;
-            }
-            break;
-        case AGA_GPU_WATCH_ATTR_ID_VIOLATION_HBM_THERMAL_RESIDENCY_ACC:
-            if (violation_get_succeeded) {
-                watch_db->watch_info[gpu_id].viol_hbm_thermal_residency_acc =
-                    violation_status.acc_hbm_thrm;
             }
             break;
         case AGA_GPU_WATCH_ATTR_ID_VIOLATION_PROC_HOT_RESIDENCY_PCT:
@@ -1262,24 +1192,36 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                 }
             }
             break;
+        case AGA_GPU_WATCH_ATTR_ID_UBB_POWER:
+            // node wide, partition 0 handles probed at create only; never
+            // amdsmi_get_node_handle/npm_info, it wakes runtime-suspended GPUs
+            if (smi_gpu_ubb_power_supported(gpu_handle)) {
+                // the return code can be BUSY while ubb_power is filled
+                power_info.ubb_power = UINT32_MAX;
+                amdsmi_get_power_info(gpu_handle, &power_info);
+                watch_db->watch_info[gpu_id].ubb_power =
+                    (power_info.ubb_power == 0) ? UINT64_MAX :
+                    AGA_WIDEN_UINT32_NA(power_info.ubb_power, UINT64_MAX);
+            } else {
+                watch_db->watch_info[gpu_id].ubb_power = UINT64_MAX;
+            }
+            break;
         default:
             break;
         }
     }
-    if (refresh_slow) {
-        slow_cache_[gpu_id] = watch_db->watch_info[gpu_id];
-    }
+    watch_rec_[gpu_id] = watch_db->watch_info[gpu_id];
     return SDK_RET_OK;
 }
 
 sdk_ret_t
 smi_state::watcher_update_watch_db(aga_gpu_watch_db_t *watch_db,
-                                   bool refresh_slow) {
+                                   const gpu_watch_tick_plan_t *plan) {
     // loop through all gpu devices
     for (uint32_t gpu = 0; gpu < num_gpu_; gpu++) {
         // update watch db
         smi_watcher_update_all_watch_fields_(gpu, gpu_handles_[gpu], watch_db,
-                                             refresh_slow);
+                                             plan);
     }
     return SDK_RET_OK;
 }
@@ -1319,54 +1261,36 @@ smi_state::cleanup_gpu_watch_inactive_subscribers_(
         }
         client_set.insert(subscriber.client_ctxt);
     }
+    // the smi-power thread must stop sampling for erased subscribers
+    if (!subscribers.empty()) {
+        power_view_rebuild_();
+    }
 
     for (auto it = client_set.begin(); it!= client_set.end(); it++) {
         client_ctxt = *it;
-        // wakeup the front end thread so it can exit
-        client_ctxt->client_inactive = true;
         AGA_TRACE_INFO("Signaling frontend gRPC thread to quit, client {}, "
                        "client ctxt {}, stream {}",
                        client_ctxt->client.c_str(),
                        (void *)client_ctxt,
                        client_ctxt->stream);
-        pthread_cond_signal(&client_ctxt->cond);
+        // wakeup the front end thread so it can exit; ctxt is freed by it
+        smi_watch_sub_client_release(client_ctxt);
     }
     return SDK_RET_OK;
 }
 
 sdk_ret_t
-smi_state::gpu_watch_notify_subscribers(void) {
-    sdk_ret_t ret;
-    aga_obj_key_t key;
-    aga_gpu_watch_client_ctxt_t *client_ctxt;
-    gpu_watch_subscriber_info_t inactive_subscriber;
-    vector<gpu_watch_subscriber_info_t> inactive_subscribers;
-    // heap-allocated: the struct is large (AGA_MAX_GPU x AGA_GPU_WATCH_ATTRS_MAX
-    // array-valued attrs) and this notify path would overflow the thread stack
-    std::unique_ptr<aga_gpu_watch_info_t> info_holder(new aga_gpu_watch_info_t());
-    aga_gpu_watch_info_t &info = *info_holder;
+smi_state::gpu_watch_notify_subscribers(bool fast_due) {
+    vector<gpu_watch_subscriber_info_t> failed_subscribers;
 
-    for (auto& it : gpu_watch_subscriber_db_.gpu_watch_map) {
-        key = it.first;
-        auto& client_info = it.second;
-
-        AGA_TRACE_VERBOSE("GPU watch {} notify subscribers", key.str());
-        memset(&info, 0, sizeof(aga_gpu_watch_info_t));
-        aga_gpu_watch_read(&key, &info);
-        for (auto client_set_it = client_info.client_set.begin();
-             client_set_it != client_info.client_set.end();
-             client_set_it++) {
-             client_ctxt = *client_set_it;
-            ret = client_ctxt->write_cb(&info, client_ctxt);
-            if (unlikely(ret != SDK_RET_OK)) {
-                // add to list of clients not reachable
-                inactive_subscriber.gpu_watch_id = info.spec.key;
-                inactive_subscriber.client_ctxt = client_ctxt;
-                inactive_subscribers.push_back(inactive_subscriber);
-            }
-        }
+    // subscribers whose gRPC thread failed to write are removed first
+    smi_watch_sub_reap(&gpu_watch_subscriber_db_, &failed_subscribers);
+    cleanup_gpu_watch_inactive_subscribers_(failed_subscribers);
+    // full frames are only enqueued here, each subscriber's gRPC thread
+    // writes them
+    if (fast_due) {
+        smi_watch_notify_full(&gpu_watch_subscriber_db_);
     }
-    cleanup_gpu_watch_inactive_subscribers_(inactive_subscribers);
     return SDK_RET_OK;
 }
 
@@ -1374,34 +1298,24 @@ static void
 watch_timer_cb_ (event::timer_t *timer)
 {
     sdk_ret_t ret;
-    bool refresh_slow;
-    aga_task_spec_t task_spec = {};
-    static uint16_t fast_ticks = 0;
-    static uint16_t slow_ticks = 0;
-    static bool slow_primed = false;
+    gpu_watch_tick_plan_t plan;
+    static aga_task_spec_t task_spec;
 
     // only start updating watch fields once at least one client has subscribed
     // to a watch group
     if (!g_smi_state.any_watch_group_subscribed()) {
         return;
     }
-    // the timer fires every AGA_WATCHER_INTERVAL seconds; sample the fast tier
-    // once per fast period and the slow tier once per slow period
-    fast_ticks += uint16_t(AGA_WATCHER_INTERVAL);
-    slow_ticks += uint16_t(AGA_WATCHER_INTERVAL);
-    if (fast_ticks < smi_watch_fast_period()) {
+    // FAST is due once per max(fast period, 1 s), SLOW once per slow period
+    smi_watch_tick_plan(&plan);
+    if (!plan.fast_due) {
+        // failed subscribers are still removed every tick
+        g_smi_state.gpu_watch_notify_subscribers(false);
         return;
     }
-    fast_ticks = 0;
-    // force a slow refresh on the very first published sample, else counters
-    // would be reported as zero until the first slow period elapses
-    refresh_slow = !slow_primed || (slow_ticks >= smi_watch_slow_period());
-    if (refresh_slow) {
-        slow_ticks = 0;
-        slow_primed = true;
-    }
-    // get latest values of all watch fields
-    g_smi_state.watcher_update_watch_db(&task_spec.watch_db, refresh_slow);
+    // static: the task spec embeds the whole watch db (~1.1 MB);
+    // aga_task_create() copies it
+    g_smi_state.watcher_update_watch_db(&task_spec.watch_db, &plan);
 
     // post task to api thread
     task_spec.task = AGA_TASK_GPU_WATCH_DB_UPDATE;
@@ -1410,7 +1324,7 @@ watch_timer_cb_ (event::timer_t *timer)
         AGA_TRACE_ERR("Failed to create GPU watch db update task, err {}",
                       ret());
     }
-    g_smi_state.gpu_watch_notify_subscribers();
+    g_smi_state.gpu_watch_notify_subscribers(true);
 }
 
 /// \brief process an gpu watch subscribe request from client
@@ -1419,19 +1333,26 @@ watch_timer_cb_ (event::timer_t *timer)
 sdk_ret_t
 smi_state::process_gpu_watch_subscribe_req(
                aga_gpu_watch_subscribe_args_t *args) {
+    sdk_ret_t ret;
     gpu_watch_client_info_t client_info = {};
 
+    // the subscriber's frame queue; without it there is no subscriber
+    ret = smi_watch_sub_attach(args->client_ctxt, num_gpu_);
+    if (unlikely(ret != SDK_RET_OK)) {
+        return ret;
+    }
     for (size_t i = 0; i < args->gpu_watch_ids.size(); i++) {
+        auto& gpu_watch_map = gpu_watch_subscriber_db_.gpu_watch_map;
+        // check if this watch was of interest to any client
+        // already
+        auto it = gpu_watch_map.find(args->gpu_watch_ids[i]);
+
         AGA_TRACE_DEBUG("Rcvd GPU watch {} subscribe request, client {}, "
                         "client ctxt {}, stream {}",
                         args->gpu_watch_ids[i].str(),
                         args->client_ctxt->client.c_str(),
                         (void *)args->client_ctxt,
                         (void *)args->client_ctxt->stream);
-        auto& gpu_watch_map = gpu_watch_subscriber_db_.gpu_watch_map;
-        // check if this watch was of interest to any client
-        // already
-        auto it = gpu_watch_map.find(args->gpu_watch_ids[i]);
         if (it == gpu_watch_map.end()) {
             // 1st time anyone is subscribing to this gpu watch
             client_info.client_set.insert(args->client_ctxt);
@@ -1450,7 +1371,60 @@ smi_state::process_gpu_watch_subscribe_req(
             }
         }
     }
+    power_view_rebuild_();
     return SDK_RET_OK;
+}
+
+void
+smi_state::power_view_rebuild_(void) {
+    gpu_entry *gpu;
+    aga_obj_key_t key;
+    gpu_watch_power_view_t::watch_t watch;
+    std::shared_ptr<gpu_watch_power_view_t> view;
+    // heap-allocated: aga_gpu_watch_info_t is large; only on (un)subscribe
+    std::unique_ptr<aga_gpu_watch_info_t> info(new aga_gpu_watch_info_t());
+
+    view = std::make_shared<gpu_watch_power_view_t>();
+    for (auto& it : gpu_watch_subscriber_db_.gpu_watch_map) {
+        if (it.second.client_set.empty()) {
+            continue;
+        }
+        key = it.first;
+        memset(info.get(), 0, sizeof(aga_gpu_watch_info_t));
+        if (aga_gpu_watch_read(&key, info.get()) != SDK_RET_OK) {
+            continue;
+        }
+        watch = {};
+        watch.key = key;
+        for (uint32_t i = 0; i < info->spec.num_attrs; i++) {
+            smi_watch_power_attr_add(&watch, info->spec.attr_id[i]);
+        }
+        for (uint32_t g = 0; g < info->spec.num_gpu; g++) {
+            gpu = gpu_db()->find(&info->spec.gpu[g]);
+            // parent GPUs have no id or handle of their own
+            if ((gpu != NULL) && !gpu->is_parent_gpu() &&
+                (gpu->id() < num_gpu_)) {
+                watch.gpu_key[watch.num_gpu] = info->spec.gpu[g];
+                watch.gpu_idx[watch.num_gpu++] = gpu->id();
+            }
+        }
+        if ((watch.num_attrs == 0) || (watch.num_gpu == 0)) {
+            continue;
+        }
+        // every live subscriber gets a partial frame per sub-second tick
+        for (auto client_ctxt : it.second.client_set) {
+            if (!client_ctxt->write_failed.load(std::memory_order_acquire)) {
+                watch.queues.push_back(client_ctxt->queue);
+            }
+        }
+        for (uint32_t g = 0; g < watch.num_gpu; g++) {
+            view->gpus.set(watch.gpu_idx[g]);
+        }
+        view->watches.push_back(watch);
+    }
+    AGA_TRACE_DEBUG("Power view rebuilt, {} watches, {} GPUs",
+                    view->watches.size(), view->gpus.count());
+    smi_watch_power_view_set(view);
 }
 
 static void
@@ -2189,8 +2163,10 @@ smi_state::teardown (void)
     if (!initialized_) {
         return SDK_RET_OK;
     }
-    // stop the watcher thread before shutting down the SMI library to
-    // avoid racing with the watcher timer callback which calls SMI APIs
+    // stop the watcher threads before shutting down the SMI library to
+    // avoid racing with their SMI calls; smi-power first, the smi-watcher
+    // publishes its power view
+    smi_watch_power_thread_stop();
     if (watcher_thread_) {
         watcher_thread_->stop();
         watcher_thread_->wait();
@@ -2200,6 +2176,25 @@ smi_state::teardown (void)
         AGA_TRACE_ERR("Failed to shutdown amd smi library, err {}", status);
         return amdsmi_ret_to_sdk_ret(status);
     }
+    return SDK_RET_OK;
+}
+
+sdk_ret_t
+smi_watch_power_read (uint32_t gpu_idx, aga_gpu_watch_fields_t *fields)
+{
+    amdsmi_status_t amdsmi_ret;
+    amdsmi_gpu_metrics_t gpu_metrics = { 0 };
+
+    if (gpu_idx >= g_smi_state.num_gpu()) {
+        return SDK_RET_INVALID_ARG;
+    }
+    // one bulk read only, no fallback, so the power tick stays short
+    amdsmi_ret = amdsmi_get_gpu_metrics_info(g_smi_state.gpu_handle(gpu_idx),
+                                             &gpu_metrics);
+    if (amdsmi_ret != AMDSMI_STATUS_SUCCESS) {
+        return amdsmi_ret_to_sdk_ret(amdsmi_ret);
+    }
+    smi_watch_fill_power_fields(&gpu_metrics, fields);
     return SDK_RET_OK;
 }
 

@@ -152,6 +152,8 @@ gpu_entry::update_handler(api_params_base *api_params) {
 void
 gpu_entry::fill_stats_(aga_gpu_stats_t *stats,
                        const aga_gpu_get_filter_t *filter) {
+    // UBB node power is NA unless the backend fills it (partition 0, MI350X+)
+    stats->ubb_power = UINT64_MAX;
     // fill stats only for non-parent GPUs
     if (child_gpus_.size()) {
         return;
@@ -320,6 +322,15 @@ gpu_entry::fill_gpu_watch_stats(aga_gpu_watch_attrs_t *stats) {
             break;
         case AGA_GPU_WATCH_ATTR_ID_ENERGY_CONSUMED:
             attr_val->long_val = stats_.energy_consumed;
+            break;
+        case AGA_GPU_WATCH_ATTR_ID_UBB_POWER:
+            attr_val->long_val = stats_.ubb_power;
+            break;
+        case AGA_GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP:
+            attr_val->long_val = stats_.firmware_timestamp;
+            break;
+        case AGA_GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER:
+            attr_val->long_val = stats_.system_clock_counter;
             break;
         case AGA_GPU_WATCH_ATTR_ID_GPU_MEMORY_USAGE:
             attr_val->long_val = stats_.gpu_memory_usage;
