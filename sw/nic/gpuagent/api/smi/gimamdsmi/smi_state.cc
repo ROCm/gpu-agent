@@ -82,20 +82,24 @@ smi_state g_smi_state;
 sdk_ret_t
 smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                amdsmi_processor_handle gpu_handle,
-               aga_gpu_watch_db_t *watch_db, bool refresh_slow) {
+               aga_gpu_watch_db_t *watch_db,
+               const gpu_watch_tick_plan_t *plan) {
     amdsmi_error_count_t ec;
     amdsmi_status_t amdsmi_ret;
     bool ecc_read_succeeded = false;
     uint64_t pcie_tx = 0, pcie_rx = 0;
+    bool refresh_slow = plan->slow_due;
     uint64_t total_correctable_count = 0;
     uint64_t total_uncorrectable_count = 0;
 
     // seed slow tier fields (ECC/XGMI/violation counters, clocks, memory) from
     // the last slow sample so they carry forward on ticks that skip the slow
-    // reads, then reset fast tier fields to NA so a failed read this tick is
-    // reported not-applicable rather than as a stale carried-forward value
-    watch_db->watch_info[gpu_id] = slow_cache_[gpu_id];
+    // reads, then reset fast and power tier fields to NA so a failed read this
+    // tick is reported not-applicable rather than as a stale carried-forward
+    // value; this backend's watcher always owns the power tier
+    watch_db->watch_info[gpu_id] = watch_rec_[gpu_id];
     aga_gpu_watch_reset_fast_fields(&watch_db->watch_info[gpu_id]);
+    aga_gpu_watch_reset_power_fields(&watch_db->watch_info[gpu_id]);
 
     // get correctable and uncorrectable total error count beforehand
     // ECC is slow tier, so the per block reads are skipped entirely on fast
@@ -242,7 +246,6 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         amdsmi_ret = amdsmi_get_gpu_metrics(gpu_handle, &metric_count,
                                             metrics.data());
         if (amdsmi_ret == AMDSMI_STATUS_SUCCESS) {
-            metrics.resize(metric_count);
             auto &wi = watch_db->watch_info[gpu_id];
             std::map<amdsmi_metric_name_t, uint64_t> mval;
             auto set_field = [&](amdsmi_metric_name_t n, uint64_t *dst) {
@@ -261,6 +264,8 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                     *dst = AGA_WIDEN_UINT16_NA((uint16_t)it->second, UINT64_MAX);
                 }
             };
+
+            metrics.resize(metric_count);
             for (const auto &m : metrics) {
                 // keep GPU-level aggregates only (skip per-XCP/AID instances)
                 if (m.res_group == AMDSMI_METRIC_RES_GROUP_GPU) {
@@ -336,21 +341,32 @@ smi_state::smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
         case AGA_GPU_WATCH_ATTR_ID_XGMI_4_THRPUT:
         case AGA_GPU_WATCH_ATTR_ID_XGMI_5_THRPUT:
             // not supported
+            break;
+        case AGA_GPU_WATCH_ATTR_ID_UBB_POWER:
+            // not supported
+            watch_db->watch_info[gpu_id].ubb_power = UINT64_MAX;
+            break;
+        case AGA_GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP:
+        case AGA_GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER:
+            // power family timestamps not supported on this backend
+            watch_db->watch_info[gpu_id].firmware_timestamp = UINT64_MAX;
+            watch_db->watch_info[gpu_id].system_clock_counter = UINT64_MAX;
+            break;
         default:
             break;
         }
     }
     if (refresh_slow) {
-        slow_cache_[gpu_id] = watch_db->watch_info[gpu_id];
+        watch_rec_[gpu_id] = watch_db->watch_info[gpu_id];
     }
     return SDK_RET_OK;
 }
 
 /// per-tick walk context for the watcher
 typedef struct watcher_walk_ctxt_s {
-    smi_state           *state;
-    aga_gpu_watch_db_t  *watch_db;
-    bool                refresh_slow;
+    smi_state                   *state;
+    aga_gpu_watch_db_t          *watch_db;
+    const gpu_watch_tick_plan_t *plan;
 } watcher_walk_ctxt_t;
 
 /// walk callback: for each gpu_entry, re-resolve the live amdsmi handle
@@ -376,20 +392,20 @@ watcher_walk_cb_ (void *obj, void *ctxt)
         return false;    // continue walk; skip this gpu this tick
     }
     wctx->state->smi_watcher_update_all_watch_fields_(
-        e->id(), live_handle, wctx->watch_db, wctx->refresh_slow);
+        e->id(), live_handle, wctx->watch_db, wctx->plan);
     return false;
 }
 
 sdk_ret_t
 smi_state::watcher_update_watch_db(aga_gpu_watch_db_t *watch_db,
-                                   bool refresh_slow) {
-    watcher_walk_ctxt_t ctxt = { this, watch_db, refresh_slow };
+                                   const gpu_watch_tick_plan_t *plan) {
+    std::unique_ptr<smi_session> sess;
+    watcher_walk_ctxt_t ctxt = { this, watch_db, plan };
 
     // acquire amdsmi session if in lazy init mode; the session is held only
     // for the duration of the tick, then released so /dev/gim-smi0 can be
     // reclaimed when idle. Multiple concurrent sessions (gRPC handlers +
     // watcher) coexist on the same refcount-gated amdsmi init.
-    std::unique_ptr<smi_session> sess;
     if (lazy_init_) {
         sess = std::make_unique<smi_session>();
         if (!sess->ok()) {
@@ -443,51 +459,29 @@ smi_state::cleanup_gpu_watch_inactive_subscribers_(
 
     for (auto it = client_set.begin(); it!= client_set.end(); it++) {
         client_ctxt = *it;
-        // wakeup the front end thread so it can exit
-        client_ctxt->client_inactive = true;
         AGA_TRACE_INFO("Signaling frontend gRPC thread to quit, client {}, "
                        "client ctxt {}, stream {}",
                        client_ctxt->client.c_str(),
                        (void *)client_ctxt,
                        client_ctxt->stream);
-        pthread_cond_signal(&client_ctxt->cond);
+        // wakeup the front end thread so it can exit; ctxt is freed by it
+        smi_watch_sub_client_release(client_ctxt);
     }
     return SDK_RET_OK;
 }
 
 sdk_ret_t
-smi_state::gpu_watch_notify_subscribers(void) {
-    sdk_ret_t ret;
-    aga_obj_key_t key;
-    aga_gpu_watch_client_ctxt_t *client_ctxt;
-    gpu_watch_subscriber_info_t inactive_subscriber;
-    vector<gpu_watch_subscriber_info_t> inactive_subscribers;
-    // heap-allocated: large struct (AGA_MAX_GPU x AGA_GPU_WATCH_ATTRS_MAX
-    // array-valued attrs) would overflow the thread stack at the current cap
-    std::unique_ptr<aga_gpu_watch_info_t> info_holder(new aga_gpu_watch_info_t());
-    aga_gpu_watch_info_t &info = *info_holder;
+smi_state::gpu_watch_notify_subscribers(bool fast_due, bool skip_power) {
+    vector<gpu_watch_subscriber_info_t> failed_subscribers;
 
-    for (auto& it : gpu_watch_subscriber_db_.gpu_watch_map) {
-        key = it.first;
-        auto& client_info = it.second;
-
-        AGA_TRACE_VERBOSE("GPU watch {} notify subscribers", key.str());
-        memset(&info, 0, sizeof(aga_gpu_watch_info_t));
-        aga_gpu_watch_read(&key, &info);
-        for (auto client_set_it = client_info.client_set.begin();
-             client_set_it != client_info.client_set.end();
-             client_set_it++) {
-             client_ctxt = *client_set_it;
-            ret = client_ctxt->write_cb(&info, client_ctxt);
-            if (unlikely(ret != SDK_RET_OK)) {
-                // add to list of clients not reachable
-                inactive_subscriber.gpu_watch_id = info.spec.key;
-                inactive_subscriber.client_ctxt = client_ctxt;
-                inactive_subscribers.push_back(inactive_subscriber);
-            }
-        }
+    // subscribers whose gRPC thread failed to write are removed first
+    smi_watch_sub_reap(&gpu_watch_subscriber_db_, &failed_subscribers);
+    cleanup_gpu_watch_inactive_subscribers_(failed_subscribers);
+    // the full frames are only enqueued here; each subscriber's own gRPC
+    // thread writes them
+    if (fast_due) {
+        smi_watch_notify_full(&gpu_watch_subscriber_db_, skip_power);
     }
-    cleanup_gpu_watch_inactive_subscribers_(inactive_subscribers);
     return SDK_RET_OK;
 }
 
@@ -495,34 +489,25 @@ static void
 watch_timer_cb_ (event::timer_t *timer)
 {
     sdk_ret_t ret;
-    bool refresh_slow;
+    gpu_watch_tick_plan_t plan;
     aga_task_spec_t task_spec = {};
-    static uint16_t fast_ticks = 0;
-    static uint16_t slow_ticks = 0;
-    static bool slow_primed = false;
 
     // only start updating watch fields once at least one client has subscribed
     // to a watch group
     if (!g_smi_state.any_watch_group_subscribed()) {
         return;
     }
-    // the timer fires every AGA_WATCHER_INTERVAL seconds; sample the fast tier
-    // once per fast period and the slow tier once per slow period
-    fast_ticks += uint16_t(AGA_WATCHER_INTERVAL);
-    slow_ticks += uint16_t(AGA_WATCHER_INTERVAL);
-    if (fast_ticks < smi_watch_fast_period()) {
+    // the timer fires every AGA_WATCHER_INTERVAL seconds; the tick plan says
+    // which tiers are due: FAST once per max(fast period, 1 s), SLOW once per
+    // slow period
+    smi_watch_tick_plan(&plan);
+    if (!plan.fast_due) {
+        // failed subscribers are still removed every tick
+        g_smi_state.gpu_watch_notify_subscribers(false, false);
         return;
     }
-    fast_ticks = 0;
-    // force a slow refresh on the very first published sample, else counters
-    // would be reported as zero until the first slow period elapses
-    refresh_slow = !slow_primed || (slow_ticks >= smi_watch_slow_period());
-    if (refresh_slow) {
-        slow_ticks = 0;
-        slow_primed = true;
-    }
     // get latest values of all watch fields
-    g_smi_state.watcher_update_watch_db(&task_spec.watch_db, refresh_slow);
+    g_smi_state.watcher_update_watch_db(&task_spec.watch_db, &plan);
 
     // post task to api thread
     task_spec.task = AGA_TASK_GPU_WATCH_DB_UPDATE;
@@ -531,7 +516,9 @@ watch_timer_cb_ (event::timer_t *timer)
         AGA_TRACE_ERR("Failed to create GPU watch db update task, err {}",
                       ret());
     }
-    g_smi_state.gpu_watch_notify_subscribers();
+    // POWER tier attrs are left out of the full frames while the smi-power
+    // thread publishes them in partial frames
+    g_smi_state.gpu_watch_notify_subscribers(true, !plan.power_by_watcher);
 }
 
 /// \brief process an gpu watch subscribe request from client
@@ -540,19 +527,26 @@ watch_timer_cb_ (event::timer_t *timer)
 sdk_ret_t
 smi_state::process_gpu_watch_subscribe_req(
                aga_gpu_watch_subscribe_args_t *args) {
+    sdk_ret_t ret;
     gpu_watch_client_info_t client_info = {};
 
+    // the subscriber's frame queue; without it there is no subscriber
+    ret = smi_watch_sub_attach(args->client_ctxt, num_gpu_);
+    if (unlikely(ret != SDK_RET_OK)) {
+        return ret;
+    }
     for (size_t i = 0; i < args->gpu_watch_ids.size(); i++) {
+        auto& gpu_watch_map = gpu_watch_subscriber_db_.gpu_watch_map;
+        // check if this watch was of interest to any client
+        // already
+        auto it = gpu_watch_map.find(args->gpu_watch_ids[i]);
+
         AGA_TRACE_DEBUG("Rcvd GPU watch {} subscribe request, client {}, "
                         "client ctxt {}, stream {}",
                         args->gpu_watch_ids[i].str(),
                         args->client_ctxt->client.c_str(),
                         (void *)args->client_ctxt,
                         (void *)args->client_ctxt->stream);
-        auto& gpu_watch_map = gpu_watch_subscriber_db_.gpu_watch_map;
-        // check if this watch was of interest to any client
-        // already
-        auto it = gpu_watch_map.find(args->gpu_watch_ids[i]);
         if (it == gpu_watch_map.end()) {
             // 1st time anyone is subscribing to this gpu watch
             client_info.client_set.insert(args->client_ctxt);

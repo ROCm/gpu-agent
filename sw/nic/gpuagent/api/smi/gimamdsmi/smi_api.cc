@@ -1878,4 +1878,30 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle_in,
     return SDK_RET_OK;
 }
 
+sdk_ret_t
+smi_watch_power_start (void)
+{
+    // no power tier on GIM, sub-second periods are rejected
+    return SDK_RET_OK;
+}
+
+sdk_ret_t
+smi_watch_period_check (uint32_t fast_ms)
+{
+    // sub-second (power tier) periods are not supported on GIM
+    if (fast_ms && (fast_ms < AGA_GPU_WATCH_FAST_TIER_MIN_MS)) {
+        AGA_TRACE_ERR("GPU watch fast period {} ms not supported on GIM",
+                      fast_ms);
+        return SDK_RET_OP_NOT_SUPPORTED;
+    }
+    return SDK_RET_OK;
+}
+
+sdk_ret_t
+smi_watch_power_read (uint32_t gpu_idx, aga_gpu_watch_fields_t *fields)
+{
+    // the power sampler never runs here, sub-second periods are rejected
+    return SDK_RET_OP_NOT_SUPPORTED;
+}
+
 }    // namespace aga

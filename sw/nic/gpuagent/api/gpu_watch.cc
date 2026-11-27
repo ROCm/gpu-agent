@@ -82,22 +82,36 @@ gpu_watch_entry::delay_delete(void) {
 
 sdk_ret_t
 gpu_watch_entry::create_handler(api_params_base *api_params) {
+    sdk_ret_t ret;
+    gpu_entry *gpu[AGA_MAX_GPU];
     aga_gpu_watch_spec_t *spec = AGA_GPU_WATCH_SPEC(api_params);
 
+    // validate everything before changing any state, so that a failed create
+    // has no side effects; look up all the GPUs first
     for (uint8_t i = 0; i < spec->num_gpu; i++) {
-        auto gpu = gpu_db()->find(&spec->gpu[i]);
-        if (unlikely(gpu == NULL)) {
+        gpu[i] = gpu_db()->find(&spec->gpu[i]);
+        if (unlikely(gpu[i] == NULL)) {
             AGA_TRACE_ERR("Failed to create GPU watch {}, GPU {} not found",
                           spec->key.str(), spec->gpu[i].str());
             return SDK_RET_INVALID_ARG;
         }
-        gpu->gpu_watch_add();
+    }
+    // the backend must be able to serve the fast period
+    ret = smi_watch_period_check(spec->fast_period_ms);
+    if (unlikely(ret != SDK_RET_OK)) {
+        AGA_TRACE_ERR("Failed to create GPU watch {}, fast period {} ms "
+                      "rejected, err {}", spec->key.str(),
+                      spec->fast_period_ms, ret());
+        return ret;
+    }
+    for (uint8_t i = 0; i < spec->num_gpu; i++) {
+        gpu[i]->gpu_watch_add();
     }
     key_ = spec->key;
     memcpy(&spec_, spec, sizeof(aga_gpu_watch_spec_t));
     // the watcher keeps a single set of periods; a config change deletes and
     // recreates the watch object, so create is the only place they can change
-    smi_watch_set_periods(spec->fast_period_secs, spec->slow_period_secs);
+    smi_watch_set_periods(spec->fast_period_ms, spec->slow_period_secs);
     return SDK_RET_OK;
 }
 
@@ -132,6 +146,8 @@ gpu_watch_entry::fill_spec_(aga_gpu_watch_spec_t *spec) {
 void
 gpu_watch_entry::fill_status_(aga_gpu_watch_status_t *status) {
     status->num_subscribers = num_subscriber_;
+    // smi-power thread overruns, counted only while it is active
+    status->missed_ticks = smi_watch_missed_ticks();
 }
 
 void

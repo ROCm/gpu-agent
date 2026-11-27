@@ -101,6 +101,13 @@ public:
     /// \return    number of GPUs
     uint32_t num_gpu(void) const { return num_gpu_; }
 
+    /// \brief    return the handle of a GPU
+    /// \param[in] idx    index of the GPU, below num_gpu()
+    /// \return    GPU handle
+    aga_gpu_handle_t gpu_handle(uint32_t idx) const {
+        return gpu_handles_[idx];
+    }
+
     /// \brief    read all the events and invokve the callback provided for each
     /// \param[in] cb    callback function pointer
     /// \param[in] ctxt  opaque context passed back to the callback
@@ -118,9 +125,13 @@ public:
     sdk_ret_t process_gpu_watch_subscribe_req(
                   aga_gpu_watch_subscribe_args_t *req);
 
-    /// \brief  notify all gpu watch subscribers
+    /// \brief  remove gpu watch subscribers whose write failed and, when the
+    ///         fast tier is due, enqueue a full frame to every subscriber
+    /// \param[in] fast_due      the fast tier was sampled this tick
+    /// \param[in] skip_power    leave the POWER tier attrs out of the full
+    ///                          frames (the smi-power thread publishes them)
     /// \return SDK_RET_OK or error status in case of failure
-    sdk_ret_t gpu_watch_notify_subscribers(void);
+    sdk_ret_t gpu_watch_notify_subscribers(bool fast_due, bool skip_power);
 
      /// \brief    watcher infra initialization
      /// \return SDK_RET_OK or error status in case of failure
@@ -131,13 +142,13 @@ public:
      sdk_ret_t watcher_destroy(void);
 
      /// \brief    get and update watch fields for all GPUs
-     /// \param[out] watch_db       db to be updated
-     /// \param[in]  refresh_slow   if false, slow tier attrs are carried
-     ///                            forward from the last refresh instead of
-     ///                            being re-read
+     /// \param[out] watch_db    db to be updated
+     /// \param[in]  plan        tiers due this tick; tiers not due are
+     ///                         carried forward from their last refresh
+     ///                         instead of being re-read
      /// \return SDK_RET_OK or error status in case of failure
      sdk_ret_t watcher_update_watch_db(aga_gpu_watch_db_t *watch_db,
-                                       bool refresh_slow);
+                                       const gpu_watch_tick_plan_t *plan);
 
      /// \brief    function to check if there are any watch groups which have
      ///           had subscribers
@@ -160,11 +171,11 @@ public:
     /// \param[in]  gpu_id        GPU id
     /// \param[in]  gpu_handle    freshly-resolved GPU handle for this tick
     /// \param[out] watch_db      db to be updated
-    /// \param[in]  refresh_slow  if false, skip the slow tier reads
+    /// \param[in]  plan          tiers due this tick
     /// \return SDK_RET_OK or error status in case of failure
     sdk_ret_t smi_watcher_update_all_watch_fields_(uint32_t gpu_id,
                   aga_gpu_handle_t gpu_handle, aga_gpu_watch_db_t *watch_db,
-                  bool refresh_slow);
+                  const gpu_watch_tick_plan_t *plan);
 
 private:
     /// \brief spawn event monitor thread
@@ -187,6 +198,10 @@ private:
     sdk_ret_t cleanup_gpu_watch_inactive_subscribers_(
                   vector<gpu_watch_subscriber_info_t>& subscribers);
 
+    /// \brief  rebuild the power view from the subscribed watches and
+    ///         publish it to the smi-power thread (smi-watcher thread only)
+    void power_view_rebuild_(void);
+
 private:
     /// initialization state
     bool initialized_;
@@ -206,9 +221,10 @@ private:
     gpu_event_db_t gpu_event_db_;
     /// gpu watch database
     gpu_watch_subscriber_db_t gpu_watch_subscriber_db_;
-    /// last slow tier sample, carried forward on ticks that skip the slow
-    /// reads so subscribers never see a gap in counter data
-    aga_gpu_watch_fields_t slow_cache_[AGA_MAX_GPU];
+    /// per GPU watch record owned by the smi-watcher thread; tiers not due
+    /// on a tick carry forward their last value so subscribers never see a
+    /// gap in counter data
+    aga_gpu_watch_fields_t watch_rec_[AGA_MAX_GPU];
 };
 
 /// global singleton smi state class instance

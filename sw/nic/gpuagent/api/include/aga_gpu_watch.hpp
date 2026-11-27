@@ -30,18 +30,43 @@ limitations under the License.
 #include "nic/gpuagent/api/include/base.hpp"
 
 /// max. number of GPU watch objects
-#define AGA_MAX_GPU_WATCH                 128
+#define AGA_MAX_GPU_WATCH                     128
 /// max. string length of string watch attribute
-#define AGA_MAX_WATCH_ATTR_STR            256
-#define AGA_MAX_GPU_WATCH_CLIENT_STR      128
-/// allowed range and default for the fast attribute sampling period, in seconds
-#define AGA_GPU_WATCH_FAST_PERIOD_MIN     1
-#define AGA_GPU_WATCH_FAST_PERIOD_MAX     60
-#define AGA_GPU_WATCH_FAST_PERIOD_DFLT    1
+#define AGA_MAX_WATCH_ATTR_STR                256
+#define AGA_MAX_GPU_WATCH_CLIENT_STR          128
+/// allowed range and default for the watcher fast sampling period, in ms;
+/// see aga_gpu_watch_fast_period_ms_valid() for the allowed values
+#define AGA_GPU_WATCH_FAST_PERIOD_MS_MIN      1
+#define AGA_GPU_WATCH_FAST_PERIOD_MS_MAX      60000
+#define AGA_GPU_WATCH_FAST_PERIOD_MS_DFLT     1000
+#define AGA_GPU_WATCH_FAST_PERIOD_SECS_MIN    1
+#define AGA_GPU_WATCH_FAST_PERIOD_SECS_MAX    60
+/// minimum refresh period of the power (gpu_metrics) tier
+#define AGA_GPU_WATCH_POWER_TIER_MIN_MS       1
+/// minimum refresh period of the remaining fast tier
+#define AGA_GPU_WATCH_FAST_TIER_MIN_MS        1000
+/// power passes buffered per subscriber before new frames are dropped; a pass
+/// is one partial frame per GPU
+#define AGA_GPU_WATCH_SUB_QUEUE_DEPTH         256
+/// maximum number of power tier attributes in one partial frame
+#define AGA_GPU_WATCH_POWER_ATTRS_MAX         16
 /// allowed range and default for the slow attribute sampling period, in seconds
-#define AGA_GPU_WATCH_SLOW_PERIOD_MIN     5
-#define AGA_GPU_WATCH_SLOW_PERIOD_MAX     3600
-#define AGA_GPU_WATCH_SLOW_PERIOD_DFLT    5
+#define AGA_GPU_WATCH_SLOW_PERIOD_MIN         5
+#define AGA_GPU_WATCH_SLOW_PERIOD_MAX         3600
+#define AGA_GPU_WATCH_SLOW_PERIOD_DFLT        5
+
+/// \brief    check a non-zero watcher fast period, in ms
+/// \param[in] ms    fast period in milliseconds
+/// \return   true for 1, 10, 100, or a multiple of 1000 within 1000-60000
+static inline bool
+aga_gpu_watch_fast_period_ms_valid (uint32_t ms)
+{
+    if ((ms == 1) || (ms == 10) || (ms == 100)) {
+        return true;
+    }
+    return ((ms >= AGA_GPU_WATCH_FAST_TIER_MIN_MS) &&
+            (ms <= AGA_GPU_WATCH_FAST_PERIOD_MS_MAX) && ((ms % 1000) == 0));
+}
 
 /// \brief    GPU attributes that are watchable
 typedef enum aga_gpu_watch_attr_id_e {
@@ -191,7 +216,11 @@ typedef enum aga_gpu_watch_attr_id_e {
     AGA_GPU_WATCH_ATTR_ID_PCIE_SPEED                                     = 137,
     AGA_GPU_WATCH_ATTR_ID_PCIE_MAX_SPEED                                 = 138,
     AGA_GPU_WATCH_ATTR_ID_ENERGY_CONSUMED                                = 139,
-    AGA_GPU_WATCH_ATTRS_MAX                                              = 140,
+    AGA_GPU_WATCH_ATTR_ID_UBB_POWER                                      = 140,
+    // PMFW gpu_metrics timestamp (10 ns units) and system clock counter (ns)
+    AGA_GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP                             = 141,
+    AGA_GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER                           = 142,
+    AGA_GPU_WATCH_ATTRS_MAX                                              = 143,
 } aga_gpu_watch_attr_id_t;
 
 /// \brief    GPU watch attribute value type
@@ -270,9 +299,10 @@ typedef struct aga_gpu_watch_spec_s {
     /// list of attributes to be monitor
     uint16_t num_attrs;
     aga_gpu_watch_attr_id_t attr_id[AGA_GPU_WATCH_ATTRS_MAX];
-    /// sampling period of fast attributes, also the subscriber notify period
-    uint32_t fast_period_secs;
-    /// sampling period of slow attributes, always >= fast_period_secs
+    /// watcher fast sampling period in ms (0 selects the default); each
+    /// attribute refreshes no faster than its tier's supported minimum
+    uint32_t fast_period_ms;
+    /// sampling period of slow attributes, always >= fast_period_ms / 1000
     uint32_t slow_period_secs;
 } aga_gpu_watch_spec_t;
 
@@ -280,6 +310,8 @@ typedef struct aga_gpu_watch_spec_s {
 typedef struct aga_gpu_watch_status_s {
     /// number of subscribers to this GPU watch object
     uint32_t num_subscribers;
+    /// power ticks whose values did not reach the receiver
+    uint64_t missed_ticks;
 } aga_gpu_watch_status_t;
 
 /// \brief GPU watch statistics
@@ -296,8 +328,28 @@ typedef struct aga_gpu_watch_info_s {
     aga_gpu_watch_stats_t stats;
 } aga_gpu_watch_info_t;
 
+/// \brief    write one full GPU watch frame to a subscriber
+/// \param[in] info       GPU watch info, shared by the watch's subscribers
+/// \param[in] dropped    frames dropped for this subscriber so far, added to
+///                       the frame's missed ticks
+/// \param[in] ctxt       subscriber client context
 typedef sdk_ret_t (*aga_gpu_watch_cb_t)(_In_ const aga_gpu_watch_info_t *info,
+                                        _In_ uint64_t dropped,
                                         _Out_ void *ctxt);
+
+/// partial (power tier only) GPU watch frame, see
+/// api/internal/aga_gpu_watch.hpp
+struct aga_gpu_watch_power_frame_s;
+
+/// \brief    write one partial (power tier only) GPU watch frame to a
+///           subscriber
+/// \param[in] frame      power frame, a subscriber queue slot
+/// \param[in] dropped    frames dropped for this subscriber so far, added to
+///                       the frame's missed ticks
+/// \param[in] ctxt       subscriber client context
+typedef sdk_ret_t (*aga_gpu_watch_power_cb_t)(
+                      _In_ const struct aga_gpu_watch_power_frame_s *frame,
+                      _In_ uint64_t dropped, _Out_ void *ctxt);
 
 /// \brief    GPU watch subscribe request from a gRPC client
 typedef struct aga_gpu_watch_subscribe_req_s {
@@ -313,6 +365,8 @@ typedef struct aga_gpu_watch_subscribe_req_s {
     void *stream;
     /// callback API to write gpu watch info to the client stream
     aga_gpu_watch_cb_t write_cb;
+    /// callback API to write partial power frames to the client stream
+    aga_gpu_watch_power_cb_t write_power_cb;
 } aga_gpu_watch_subscribe_req_t;
 
 /// \brief     create gpu watch object

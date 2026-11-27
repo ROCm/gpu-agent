@@ -27,6 +27,7 @@ limitations under the License.
 #include "nic/gpuagent/api/include/aga_init.hpp"
 #include "nic/gpuagent/api/aga_state.hpp"
 #include "nic/gpuagent/api/smi/smi_api.hpp"
+#include "nic/gpuagent/api/smi/smi_watch.hpp"
 
 sdk_ret_t
 aga_api_init (aga_api_init_params_t *init_params)
@@ -49,6 +50,18 @@ aga_api_init (aga_api_init_params_t *init_params)
         return SDK_RET_ERR;
     }
     return SDK_RET_OK;
+}
+
+void
+aga_watch_power_init (void)
+{
+    sdk_ret_t ret;
+
+    ret = aga::smi_watch_power_start();
+    if (ret != SDK_RET_OK) {
+        AGA_TRACE_ERR("Failed to start GPU watch power sampler, err {}, "
+                      "sub-second periods not supported", ret());
+    }
 }
 
 sdk_ret_t
