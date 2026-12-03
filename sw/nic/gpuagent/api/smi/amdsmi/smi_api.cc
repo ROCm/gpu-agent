@@ -20,6 +20,8 @@ limitations under the License.
 ///
 //----------------------------------------------------------------------------
 
+#include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <iomanip>
 #include <mutex>
@@ -48,6 +50,9 @@ namespace aga {
 #define AMDSMI_DEEP_SLEEP_THRESHOLD     140
 #define AMDSMI_COUNTER_RESOLUTION       15.3
 #define CPER_BUF_SIZE                   (4 * 1024 * 1024) // 4 MB
+// every amdsmi_get_gpu_cper_entries() call re-reads the whole driver CPER ring,
+// so ask for many headers per call
+#define CPER_HDRS_PER_CALL              4096
 
 
 /// cache GPU metrics so that we don't do repeated calls while filling spec,
@@ -2418,16 +2423,14 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle,
                           aga_cper_severity_t severity, aga_cper_info_t *info)
 {
     char *cper_data;
-    char *cper_buffer;
+    uint64_t buf_size;
     uint64_t cursor = 0;
+    uint64_t num_cper_hdr;
     uint32_t severity_mask;
+    amdsmi_cper_hdr_t **cper_hdrs;
     amdsmi_status_t afid_status;
     uint64_t total_cper_entries = 0;
-    uint64_t buf_size = CPER_BUF_SIZE;
-    uint32_t prev_cper_record_size = 0;
-    uint64_t num_cper_hdr = AGA_GPU_MAX_CPER_ENTRY;
     amdsmi_status_t status = AMDSMI_STATUS_MORE_DATA;
-    amdsmi_cper_hdr_t *cper_hdrs[AGA_GPU_MAX_CPER_ENTRY];
 
     // set severity mask
     switch (severity) {
@@ -2446,11 +2449,21 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle,
                         (1 << AMDSMI_CPER_SEV_NON_FATAL_CORRECTED);
         break;
     }
-    // allocate memory for CPER data
-    cper_data = (char *)malloc(buf_size);
-    // cper_buffer is used to keep track of each individual record
-    cper_buffer = cper_data;
+    // allocate memory for CPER data and headers
+    cper_data = (char *)malloc(CPER_BUF_SIZE);
+    cper_hdrs = (amdsmi_cper_hdr_t **)calloc(CPER_HDRS_PER_CALL,
+                                             sizeof(amdsmi_cper_hdr_t *));
+    if ((cper_data == NULL) || (cper_hdrs == NULL)) {
+        free(cper_data);
+        free(cper_hdrs);
+        return SDK_RET_OOM;
+    }
+    // records come back oldest first; info->cper_entry is used as a circular
+    // window so that the newest AGA_GPU_MAX_CPER_ENTRY records are kept
     while (status == AMDSMI_STATUS_MORE_DATA) {
+        // buf_size and num_cper_hdr are in/out, reset them on every call
+        buf_size = CPER_BUF_SIZE;
+        num_cper_hdr = CPER_HDRS_PER_CALL;
         // get CPER entries
         status = amdsmi_get_gpu_cper_entries(gpu_handle, severity_mask,
                      cper_data, &buf_size, cper_hdrs, &num_cper_hdr, &cursor);
@@ -2460,44 +2473,61 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle,
                           gpu_handle, status);
             // free allocated memory
             free(cper_data);
+            free(cper_hdrs);
             return amdsmi_ret_to_sdk_ret(status);
         }
-        for (uint64_t i = 0;
-             i < num_cper_hdr && total_cper_entries < AGA_GPU_MAX_CPER_ENTRY;
-             i++, total_cper_entries++) {
-            auto cper_entry = &info->cper_entry[info->num_cper_entry++];
+        for (uint64_t i = 0; i < num_cper_hdr; i++, total_cper_entries++) {
+            auto cper_entry =
+                &info->cper_entry[total_cper_entries % AGA_GPU_MAX_CPER_ENTRY];
 
-            cper_entry->record_id = std::string(cper_hdrs[i]->record_id);
+            cper_entry->record_id = std::string(cper_hdrs[i]->record_id,
+                strnlen(cper_hdrs[i]->record_id,
+                        sizeof(cper_hdrs[i]->record_id)));
             cper_entry->severity =
                 smi_to_aga_cper_severity(cper_hdrs[i]->error_severity);
             cper_entry->revision = cper_hdrs[i]->revision;
+            cper_entry->timestamp.clear();
             if (cper_hdrs[i]->cper_valid_bits.valid_bits.timestamp) {
                 cper_entry->timestamp =
 					timestamp_string_from_cper_timestamp(
 						&cper_hdrs[i]->timestamp);
             }
-            cper_entry->creator_id = std::string(cper_hdrs[i]->creator_id);
+            cper_entry->creator_id = std::string(cper_hdrs[i]->creator_id,
+                strnlen(cper_hdrs[i]->creator_id,
+                        sizeof(cper_hdrs[i]->creator_id)));
             cper_entry->notification_type =
                 smi_to_aga_cper_notification_type(cper_hdrs[i]->notify_type);
-            // get AMD field ids from the cper record
-            cper_buffer += prev_cper_record_size;
+            // get AMD field ids from the cper record, cper_hdrs[i] points to
+            // the start of the record in cper_data
             // initialize num_af_id to be the size of the array
             cper_entry->num_af_id = AGA_GPU_MAX_AF_ID_PER_CPER;
-            afid_status = amdsmi_get_afids_from_cper(cper_buffer,
+            afid_status = amdsmi_get_afids_from_cper((char *)cper_hdrs[i],
                               cper_hdrs[i]->record_length, cper_entry->af_id,
                               &cper_entry->num_af_id);
             if (afid_status != AMDSMI_STATUS_SUCCESS) {
                 cper_entry->num_af_id = 0;
                 AGA_TRACE_ERR("Failed to get AMD field id for CPER entry for "
-                              "GPU {}, err {}", gpu_handle, status);
+                              "GPU {}, err {}", gpu_handle, afid_status);
             }
-            // update prev_cper_record_size
-            prev_cper_record_size = cper_hdrs[i]->record_length;
+        }
+        if ((status == AMDSMI_STATUS_MORE_DATA) && (num_cper_hdr == 0)) {
+            // no forward progress, bail out instead of looping forever
+            break;
         }
     }
 
     // free allocated memory
     free(cper_data);
+    free(cper_hdrs);
+
+    // order the window oldest to newest
+    if (total_cper_entries > AGA_GPU_MAX_CPER_ENTRY) {
+        std::rotate(info->cper_entry,
+            info->cper_entry + (total_cper_entries % AGA_GPU_MAX_CPER_ENTRY),
+            info->cper_entry + AGA_GPU_MAX_CPER_ENTRY);
+    }
+    info->num_cper_entry = (uint32_t)std::min(total_cper_entries,
+                                              (uint64_t)AGA_GPU_MAX_CPER_ENTRY);
     return SDK_RET_OK;
 }
 
