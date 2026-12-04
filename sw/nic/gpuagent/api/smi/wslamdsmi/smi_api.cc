@@ -2480,13 +2480,14 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle,
                           const aga_obj_key_t *gpu_key,
                           aga_cper_severity_t severity, aga_cper_info_t *info)
 {
+    uint64_t skip;
     char *cper_data;
     uint64_t buf_size;
     uint64_t cursor = 0;
     uint64_t num_cper_hdr;
     uint32_t severity_mask;
-    amdsmi_cper_hdr_t **cper_hdrs;
     amdsmi_status_t afid_status;
+    amdsmi_cper_hdr_t **cper_hdrs;
     uint64_t total_cper_entries = 0;
     amdsmi_status_t status = AMDSMI_STATUS_MORE_DATA;
 
@@ -2534,7 +2535,14 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle,
             free(cper_hdrs);
             return amdsmi_ret_to_sdk_ret(status);
         }
-        for (uint64_t i = 0; i < num_cper_hdr; i++, total_cper_entries++) {
+        // only the newest AGA_GPU_MAX_CPER_ENTRY records of this page can end
+        // up in the window, skip decoding the older ones
+        skip = 0;
+        if (num_cper_hdr > AGA_GPU_MAX_CPER_ENTRY) {
+            skip = num_cper_hdr - AGA_GPU_MAX_CPER_ENTRY;
+        }
+        total_cper_entries += skip;
+        for (uint64_t i = skip; i < num_cper_hdr; i++, total_cper_entries++) {
             auto cper_entry =
                 &info->cper_entry[total_cper_entries % AGA_GPU_MAX_CPER_ENTRY];
 
