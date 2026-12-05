@@ -26,6 +26,8 @@ limitations under the License.
 #ifndef __INTERNAL_AGA_GPU_WATCH_HPP__
 #define __INTERNAL_AGA_GPU_WATCH_HPP__
 
+#include <atomic>
+#include <memory>
 #include <vector>
 #include "nic/gpuagent/api/include/base.hpp"
 #include "nic/gpuagent/api/include/aga_gpu_watch.hpp"
@@ -284,13 +286,22 @@ typedef struct aga_gpu_watch_fields_s {
     /// PCIe link speed (in GT/s) from amdsmi_get_pcie_info
     uint64_t pcie_speed;
     uint64_t pcie_max_speed;
+    /// UBB node power (W) from amdsmi_get_power_info; partition 0 only
+    uint64_t ubb_power;
+    /// PMFW attached gpu_metrics timestamp (10 ns units), bulk metrics read
+    uint64_t firmware_timestamp;
+    /// gpu_metrics system clock counter (ns), bulk metrics read
+    uint64_t system_clock_counter;
 } aga_gpu_watch_fields_t;
 
 /// \brief    reset the fast-tier fields of a watch record to the NA sentinel
-/// fast-tier fields are re-read every watcher tick, so they must start at NA:
+/// fast-tier fields are re-read every fast tick, so they must start at NA:
 /// a failed read then reports not-applicable instead of a stale value carried
-/// forward from the last slow refresh. slow-tier fields are untouched here so
-/// counters keep carrying forward on ticks that skip the slow reads.
+/// forward from an earlier tick. slow-tier fields are untouched here so
+/// counters keep carrying forward on ticks that skip the slow reads, and so
+/// are the power-tier fields (see aga_gpu_watch_reset_power_fields()) and UBB
+/// node power, which each backend's FAST tick writes explicitly (NA when the
+/// read fails or is unsupported) and which is otherwise carried forward
 static inline void
 aga_gpu_watch_reset_fast_fields (aga_gpu_watch_fields_t *wi)
 {
@@ -304,11 +315,6 @@ aga_gpu_watch_reset_fast_fields (aga_gpu_watch_fields_t *wi)
     wi->umc_activity = UINT64_MAX;
     wi->mm_activity = UINT64_MAX;
     wi->avg_power = UINT64_MAX;
-    wi->gfx_voltage = UINT64_MAX;
-    wi->soc_voltage = UINT64_MAX;
-    wi->mem_voltage = UINT64_MAX;
-    wi->energy_consumed = UINT64_MAX;
-    wi->gpu_power_usage = UINT64_MAX;
     wi->vram_max_bandwidth = UINT64_MAX;
     wi->edge_temperature = UINT64_MAX;
     wi->pcie_replay_count = UINT64_MAX;
@@ -327,9 +333,66 @@ aga_gpu_watch_reset_fast_fields (aga_gpu_watch_fields_t *wi)
     wi->jpeg_busy_inst_count = 0;
 }
 
+/// \brief    reset the power-tier fields of a watch record to the NA sentinel
+/// the power tier (gpu metrics power family) is re-read by its owner every
+/// power tick from one gpu metrics read, so a failed read reports NA for the
+/// tick instead of a stale value
+static inline void
+aga_gpu_watch_reset_power_fields (aga_gpu_watch_fields_t *wi)
+{
+    wi->gfx_voltage = UINT64_MAX;
+    wi->soc_voltage = UINT64_MAX;
+    wi->mem_voltage = UINT64_MAX;
+    wi->viol_current_acc_counter = UINT64_MAX;
+    wi->viol_proc_hot_residency_acc = UINT64_MAX;
+    wi->viol_ppt_residency_acc = UINT64_MAX;
+    wi->viol_socket_thermal_residency_acc = UINT64_MAX;
+    wi->viol_vr_thermal_residency_acc = UINT64_MAX;
+    wi->viol_hbm_thermal_residency_acc = UINT64_MAX;
+    wi->gpu_power_usage = UINT64_MAX;
+    wi->energy_consumed = UINT64_MAX;
+    wi->firmware_timestamp = UINT64_MAX;
+    wi->system_clock_counter = UINT64_MAX;
+}
+
 typedef struct aga_gpu_watch_db_s {
     aga_gpu_watch_fields_t watch_info[AGA_MAX_GPU];
 } aga_gpu_watch_db_t;
+
+/// \brief    one GPU of a partial (power tier only) GPU watch frame
+typedef struct aga_gpu_watch_power_gpu_s {
+    /// index of the GPU in the backend's GPU handle list
+    uint32_t gpu_idx;
+    /// uuid of the GPU, so the writer needs no GPU db lookup per frame
+    aga_obj_key_t gpu;
+    /// power tier values, in the frame's attr_id[] order; NA is UINT64_MAX
+    uint64_t val[AGA_GPU_WATCH_POWER_ATTRS_MAX];
+} aga_gpu_watch_power_gpu_t;
+
+/// \brief    partial (power tier only) GPU watch frame, one subscriber queue
+///           slot
+/// NOTE:
+/// variable length: gpu[] holds num_gpu entries; the smi-power thread
+/// publishes one frame per GPU read, so num_gpu is 1 and a slot holds one GPU
+typedef struct aga_gpu_watch_power_frame_s {
+    /// gpu watch id
+    aga_obj_key_t watch_key;
+    /// power tick sequence number
+    uint64_t seq;
+    /// power ticks overrun by the smi-power thread so far
+    uint64_t missed_ticks;
+    /// number of GPUs in gpu[]
+    uint32_t num_gpu;
+    /// number of power tier attrs per GPU
+    uint32_t num_attrs;
+    /// power tier attrs refreshed this tick, in the watch spec order
+    aga_gpu_watch_attr_id_t attr_id[AGA_GPU_WATCH_POWER_ATTRS_MAX];
+    /// per GPU values
+    aga_gpu_watch_power_gpu_t gpu[];
+} aga_gpu_watch_power_frame_t;
+
+/// per subscriber bounded frame queue, see api/smi/smi_watch.hpp
+typedef struct gpu_watch_sub_queue_s gpu_watch_sub_queue_t;
 
 /// \brief    GPU watch client context sent from frontend to backend
 typedef struct aga_gpu_watch_client_ctxt_s {
@@ -337,17 +400,21 @@ typedef struct aga_gpu_watch_client_ctxt_s {
     std::string client;
     /// client_inactive is set to true by the backend thread when
     /// gRPC client is no longer active
-    bool client_inactive;
-    /// condition variable the front end gRPC thread is going to wait on
-    pthread_cond_t cond;
-    /// mutex lock to keep the gRPC thread alive
-    pthread_mutex_t lock;
+    std::atomic<bool> client_inactive;
     /// opaque context sent from gRPC thread to backend
     /// NOTE:
     /// gRPC response stream to periodically publish watch attributes to
     void *stream;
     /// callback API to write gpu watch info to the client stream
     aga_gpu_watch_cb_t write_cb;
+    /// callback API to write partial power frames to the client stream
+    aga_gpu_watch_power_cb_t write_power_cb;
+    /// set by the gRPC thread when a write failed; the smi-watcher then
+    /// removes the subscriber and sets client_inactive
+    std::atomic<bool> write_failed;
+    /// bounded frame queue, allocated by the smi-watcher at subscribe and
+    /// drained by the subscriber's gRPC thread
+    std::shared_ptr<gpu_watch_sub_queue_t> queue;
 } aga_gpu_watch_client_ctxt_t;
 
 /// \brief    GPU watch subscribe request from a gRPC client

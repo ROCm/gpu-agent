@@ -21,6 +21,7 @@ limitations under the License.
 //----------------------------------------------------------------------------
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <iomanip>
@@ -63,6 +64,10 @@ std::unordered_map<aga_gpu_handle_t, amdsmi_gpu_metrics_t> g_gpu_metrics;
 #define AMDSMI_ASIC_IS_RDNA(gfx_ver)    (((gfx_ver) >> 12) == 1)
 /// RDNA GPU handles, recorded at init; read-only during serving so no lock needed
 std::unordered_set<aga_gpu_handle_t> g_rdna_gpus;
+/// partition 0 GPU handles with a valid UBB node power reading, recorded at
+/// create; GPUs can be created after init, so guarded by g_ubb_power_mu
+static std::unordered_set<aga_gpu_handle_t> g_ubb_power_gpus;
+static std::mutex g_ubb_power_mu;
 /// counter resolution in uJ; this is a constant value that we get once during
 /// init time and use whenever we want to calculate energy accumalated
 float g_energy_counter_resolution;
@@ -263,6 +268,46 @@ smi_gpu_init_config_ (aga_gpu_handle_t gpu_handle, aga_gpu_spec_t *spec,
                 vc_data.curve.vc_points[i].voltage;
         }
     }
+}
+
+/// \brief    decide UBB node power support once at create time
+/// \param[in] gpu_handle    GPU handle
+/// \param[in] status        GPU status (partition id)
+static void
+smi_gpu_init_ubb_power_ (aga_gpu_handle_t gpu_handle,
+                         const aga_gpu_status_t *status)
+{
+    bool supported;
+    amdsmi_status_t amdsmi_ret;
+    amdsmi_power_info_t power_info = {};
+
+    // UBB power is node wide; only the primary partition reports it
+    if ((status->partition_id != 0) &&
+        (status->partition_id != AGA_GPU_INVALID_PARTITION_ID)) {
+        return;
+    }
+    // never amdsmi_get_node_handle/npm_info, it wakes runtime-suspended GPUs;
+    // ignore the return code, it can be BUSY while ubb_power is still filled
+    power_info.ubb_power = UINT32_MAX;
+    amdsmi_ret = amdsmi_get_power_info(gpu_handle, &power_info);
+    supported = (power_info.ubb_power != UINT32_MAX) &&
+                (power_info.ubb_power != 0);
+    if (supported) {
+        std::lock_guard<std::mutex> lock(g_ubb_power_mu);
+
+        g_ubb_power_gpus.insert(gpu_handle);
+    }
+    AGA_TRACE_INFO("GPU {} UBB power {}supported (probe {}W, ret {})",
+                   gpu_handle, supported ? "" : "not ",
+                   power_info.ubb_power, amdsmi_ret);
+}
+
+bool
+smi_gpu_ubb_power_supported (aga_gpu_handle_t gpu_handle)
+{
+    std::lock_guard<std::mutex> lock(g_ubb_power_mu);
+
+    return (g_ubb_power_gpus.count(gpu_handle) != 0);
 }
 
 /// \brief     function to get name for amdsmi firmware block enum
@@ -1352,6 +1397,7 @@ smi_gpu_fill_stats (aga_gpu_handle_t gpu_handle,
                     const aga_gpu_get_filter_t *filter)
 {
     amdsmi_status_t amdsmi_ret;
+    amdsmi_power_info_t power_info = {};
     uint64_t sent, received, max_pkt_size;
     amdsmi_gpu_metrics_t metrics_info = {};
     amdsmi_gpu_metrics_t cached_metrics = {};
@@ -1591,6 +1637,13 @@ smi_gpu_fill_stats (aga_gpu_handle_t gpu_handle,
             stats->usage.umc_activity =
                 AGA_WIDEN_UINT16_NA(cached_metrics.average_umc_activity, UINT32_MAX);
         }
+    }
+    // UBB node power, partition 0 handles probed at create only
+    if (smi_gpu_ubb_power_supported(gpu_handle)) {
+        power_info.ubb_power = UINT32_MAX;
+        amdsmi_get_power_info(gpu_handle, &power_info);
+        stats->ubb_power = (power_info.ubb_power == 0) ? UINT64_MAX :
+            AGA_WIDEN_UINT32_NA(power_info.ubb_power, UINT64_MAX);
     }
     return SDK_RET_OK;
 }
@@ -2395,6 +2448,8 @@ smi_gpu_init_attrs (aga_gpu_handle_t gpu_handle, const aga_obj_key_t *gpu_key,
     smi_gpu_fill_spec(gpu_handle, gpu_key, spec);
     // read the config attributes
     smi_gpu_init_config_(gpu_handle, spec, status);
+    // decide UBB node power support once
+    smi_gpu_init_ubb_power_(gpu_handle, status);
     return SDK_RET_OK;
 }
 
@@ -2536,6 +2591,65 @@ smi_gpu_get_cper_entries (aga_gpu_handle_t gpu_handle,
     }
     info->num_cper_entry = (uint32_t)std::min(total_cper_entries,
                                               (uint64_t)AGA_GPU_MAX_CPER_ENTRY);
+    return SDK_RET_OK;
+}
+
+/// amdsmi gpu metrics cache default; the library reads
+/// AMDSMI_GPU_METRICS_CACHE_MS once at load
+#define AGA_AMDSMI_GPU_METRICS_CACHE_DFLT_MS    1
+
+/// \brief    effective amdsmi gpu metrics cache duration, in ms
+/// NOTE:
+/// mirrors amdsmi's own parsing (max(0, stoi(env)), default if unparsable)
+static uint32_t
+smi_gpu_metrics_cache_ms_ (void)
+{
+    long val;
+    char *end;
+    const char *env = std::getenv("AMDSMI_GPU_METRICS_CACHE_MS");
+
+    if ((env == nullptr) || (*env == '\0')) {
+        return AGA_AMDSMI_GPU_METRICS_CACHE_DFLT_MS;
+    }
+    val = strtol(env, &end, 10);
+    if (end == env) {
+        return AGA_AMDSMI_GPU_METRICS_CACHE_DFLT_MS;
+    }
+    if (val < 0) {
+        return 0;
+    }
+    return (val > (long)UINT32_MAX) ? UINT32_MAX : (uint32_t)val;
+}
+
+sdk_ret_t
+smi_watch_power_start (void)
+{
+    // bounded by the backend's GPU list; only the GPUs of the power view are
+    // read. on failure the POWER tier stays with the smi-watcher
+    return smi_watch_power_thread_start(g_smi_state.num_gpu());
+}
+
+sdk_ret_t
+smi_watch_period_check (uint32_t fast_ms)
+{
+    uint32_t cache_ms;
+
+    if ((fast_ms == 0) || (fast_ms >= AGA_GPU_WATCH_FAST_TIER_MIN_MS)) {
+        return SDK_RET_OK;
+    }
+    // a gpu metrics cache longer than the period would repeat stale values
+    cache_ms = smi_gpu_metrics_cache_ms_();
+    if (cache_ms > fast_ms) {
+        AGA_TRACE_ERR("GPU watch fast period {} ms is shorter than "
+                      "AMDSMI_GPU_METRICS_CACHE_MS {} ms", fast_ms, cache_ms);
+        return SDK_RET_INVALID_ARG;
+    }
+    // sub-second periods are sampled by the smi-power thread
+    if (smi_watch_power_thread_failed()) {
+        AGA_TRACE_ERR("GPU watch fast period {} ms not supported, smi-power "
+                      "thread failed to start", fast_ms);
+        return SDK_RET_OP_NOT_SUPPORTED;
+    }
     return SDK_RET_OK;
 }
 

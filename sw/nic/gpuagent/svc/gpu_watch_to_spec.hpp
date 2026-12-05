@@ -67,6 +67,12 @@ aga_gpu_watch_attr_id_to_api_spec (GPUWatchAttrId id)
         return AGA_GPU_WATCH_ATTR_ID_MEM_VOLTAGE;
     case amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_ENERGY_CONSUMED:
         return AGA_GPU_WATCH_ATTR_ID_ENERGY_CONSUMED;
+    case amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_UBB_POWER:
+        return AGA_GPU_WATCH_ATTR_ID_UBB_POWER;
+    case amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP:
+        return AGA_GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP;
+    case amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER:
+        return AGA_GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER;
     case amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_GPU_MEMORY_USAGE:
         return AGA_GPU_WATCH_ATTR_ID_GPU_MEMORY_USAGE;
     case amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_ECC_CORRECT_TOTAL:
@@ -324,7 +330,9 @@ aga_gpu_watch_proto_to_api_spec (aga_gpu_watch_spec_t *api_spec,
 {
     int num_gpu;
     int num_attrs;
-    uint32_t fast_secs, slow_secs;
+    uint32_t fast_ms;
+    uint32_t slow_secs;
+    uint32_t fast_secs;
 
     if (unlikely(aga_obj_key_proto_to_api_spec(&api_spec->key,
                      proto_spec.id()) != SDK_RET_OK)) {
@@ -365,15 +373,26 @@ aga_gpu_watch_proto_to_api_spec (aga_gpu_watch_spec_t *api_spec,
             aga_gpu_watch_attr_id_to_api_spec(proto_spec.attribute(i));
     }
     api_spec->num_attrs = num_attrs;
-    api_spec->fast_period_secs = proto_spec.fastperiodsecs();
+    api_spec->fast_period_ms = proto_spec.fastperiodms();
     api_spec->slow_period_secs = proto_spec.slowperiodsecs();
-    if (api_spec->fast_period_secs &&
-        ((api_spec->fast_period_secs < AGA_GPU_WATCH_FAST_PERIOD_MIN) ||
-         (api_spec->fast_period_secs > AGA_GPU_WATCH_FAST_PERIOD_MAX))) {
-        AGA_TRACE_ERR("GPU watch {} fast period {} out of allowed range {}-{}",
-                      api_spec->key.str(), api_spec->fast_period_secs,
-                      AGA_GPU_WATCH_FAST_PERIOD_MIN,
-                      AGA_GPU_WATCH_FAST_PERIOD_MAX);
+    fast_secs = proto_spec.fastperiodsecs();
+    if ((api_spec->fast_period_ms == 0) && fast_secs) {
+        if ((fast_secs < AGA_GPU_WATCH_FAST_PERIOD_SECS_MIN) ||
+            (fast_secs > AGA_GPU_WATCH_FAST_PERIOD_SECS_MAX)) {
+            AGA_TRACE_ERR("GPU watch {} fast period {} secs out of allowed "
+                          "range {}-{}", api_spec->key.str(), fast_secs,
+                          AGA_GPU_WATCH_FAST_PERIOD_SECS_MIN,
+                          AGA_GPU_WATCH_FAST_PERIOD_SECS_MAX);
+            return SDK_RET_INVALID_ARG;
+        }
+        api_spec->fast_period_ms = fast_secs * 1000;
+    }
+    if (api_spec->fast_period_ms &&
+        !aga_gpu_watch_fast_period_ms_valid(api_spec->fast_period_ms)) {
+        AGA_TRACE_ERR("GPU watch {} fast period {} ms is invalid, allowed "
+                      "values are 1, 10, 100 or a multiple of 1000 up to {}",
+                      api_spec->key.str(), api_spec->fast_period_ms,
+                      AGA_GPU_WATCH_FAST_PERIOD_MS_MAX);
         return SDK_RET_INVALID_ARG;
     }
     if (api_spec->slow_period_secs &&
@@ -386,13 +405,13 @@ aga_gpu_watch_proto_to_api_spec (aga_gpu_watch_spec_t *api_spec,
         return SDK_RET_INVALID_ARG;
     }
     // 0 selects the default, so compare the periods that end up in effect
-    fast_secs = api_spec->fast_period_secs ? api_spec->fast_period_secs :
-                    AGA_GPU_WATCH_FAST_PERIOD_DFLT;
+    fast_ms = api_spec->fast_period_ms ? api_spec->fast_period_ms :
+                  AGA_GPU_WATCH_FAST_PERIOD_MS_DFLT;
     slow_secs = api_spec->slow_period_secs ? api_spec->slow_period_secs :
                     AGA_GPU_WATCH_SLOW_PERIOD_DFLT;
-    if (slow_secs < fast_secs) {
-        AGA_TRACE_ERR("GPU watch {} slow period {} is less than fast period {}",
-                      api_spec->key.str(), slow_secs, fast_secs);
+    if ((slow_secs * 1000) < fast_ms) {
+        AGA_TRACE_ERR("GPU watch {} slow period {} secs is less than fast "
+                      "period {} ms", api_spec->key.str(), slow_secs, fast_ms);
         return SDK_RET_INVALID_ARG;
     }
     return SDK_RET_OK;
