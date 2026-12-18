@@ -38,6 +38,9 @@ typedef struct aga_api_init_params_s {
 /// \return #SDK_RET_OK on success, failure status code on error
 sdk_ret_t aga_api_init(aga_api_init_params_t *init_params);
 
+/// \brief    start the GPU watch power tier sampler, after GPU creation
+void aga_watch_power_init(void);
+
 /// \brief    cleanup routine for API layer
 /// \return #SDK_RET_OK on success, failure status code on error
 sdk_ret_t aga_api_teardown(void);

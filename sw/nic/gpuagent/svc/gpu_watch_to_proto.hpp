@@ -30,6 +30,7 @@ limitations under the License.
 #include "nic/gpuagent/svc/gpu_watch.hpp"
 #include "nic/gpuagent/api/include/aga_gpu_watch.hpp"
 #include "nic/gpuagent/api/include/aga_gpu.hpp"
+#include "nic/gpuagent/api/internal/aga_gpu_watch.hpp"
 
 // map a clock-array sub_type (aga_gpu_clock_type_t) to the clock_type label the
 // exporter emits verbatim. These are the pull path's normalized values
@@ -103,6 +104,7 @@ aga_gpu_watch_attr_id_to_units (aga_gpu_watch_attr_id_t id)
     case AGA_GPU_WATCH_ATTR_ID_EDGE_TEMP:
         return std::string("C");
     case AGA_GPU_WATCH_ATTR_ID_GPU_POWER_USAGE:
+    case AGA_GPU_WATCH_ATTR_ID_UBB_POWER:
         return std::string("Watts");
     case AGA_GPU_WATCH_ATTR_ID_VCN_ACTIVITY:
     case AGA_GPU_WATCH_ATTR_ID_JPEG_ACTIVITY:
@@ -131,6 +133,9 @@ aga_gpu_watch_attr_id_to_units (aga_gpu_watch_attr_id_t id)
     case AGA_GPU_WATCH_ATTR_ID_PCIE_SPEED:
     case AGA_GPU_WATCH_ATTR_ID_PCIE_MAX_SPEED:
         return std::string("GT/s");
+    case AGA_GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP:
+    case AGA_GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER:
+        return std::string("ns");
     default:
         // ECC/PCIe/violation accumulated counters are dimensionless counts
         return std::string("");
@@ -174,6 +179,12 @@ aga_gpu_watch_attr_id_to_proto (aga_gpu_watch_attr_id_t id)
         return amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_MEM_VOLTAGE;
     case AGA_GPU_WATCH_ATTR_ID_ENERGY_CONSUMED:
         return amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_ENERGY_CONSUMED;
+    case AGA_GPU_WATCH_ATTR_ID_UBB_POWER:
+        return amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_UBB_POWER;
+    case AGA_GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP:
+        return amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_FIRMWARE_TIMESTAMP;
+    case AGA_GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER:
+        return amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_SYSTEM_CLOCK_COUNTER;
     case AGA_GPU_WATCH_ATTR_ID_GPU_MEMORY_USAGE:
         return amdgpu::GPUWatchAttrId::GPU_WATCH_ATTR_ID_GPU_MEMORY_USAGE;
     case AGA_GPU_WATCH_ATTR_ID_ECC_CORRECT_TOTAL:
@@ -438,6 +449,7 @@ aga_gpu_watch_spec_to_proto (amdgpu::GPUWatchSpec *proto_spec,
         proto_spec->add_attribute(aga_gpu_watch_attr_id_to_proto(
                                       spec->attr_id[i]));
     }
+    proto_spec->set_fastpollingperiod(spec->fast_period_ms);
 }
 
 // populate proto buf status from gpu watch API status
@@ -446,6 +458,7 @@ aga_gpu_watch_status_to_proto (amdgpu::GPUWatchStatus *proto_status,
                                const aga_gpu_watch_status_t *status)
 {
     proto_status->set_numsubscribers(status->num_subscribers);
+    proto_status->set_missedticks(status->missed_ticks);
 }
 
 // populate proto buf stats from gpu watch API stats
@@ -511,6 +524,47 @@ aga_gpu_watch_info_to_proto (void *ctxt, const aga_gpu_watch_info_t *info)
     aga_gpu_watch_spec_to_proto(proto_info->mutable_spec(), &info->spec);
     aga_gpu_watch_status_to_proto(proto_info->mutable_status(), &info->status);
     aga_gpu_watch_stats_to_proto(proto_info->mutable_stats(), &info->stats);
+}
+
+// populate a full frame of the subscribe stream: the GPU watch info with
+// the receiving subscriber's MissedTicks at send time
+static inline void
+aga_gpu_watch_full_frame_to_proto (amdgpu::GPUWatch *proto_info,
+                                   const aga_gpu_watch_info_t *info,
+                                   uint64_t missed)
+{
+    aga_gpu_watch_info_to_proto(proto_info, info);
+    proto_info->mutable_status()->set_missedticks(missed);
+}
+
+// populate a partial (power tier only) frame of the subscribe stream: Spec
+// carries only the watch Id (an empty Attribute list marks a partial frame),
+// Status only MissedTicks, and Stats per GPU only the power tier attrs
+// refreshed this tick, as {Id, Value.LongVal} without Units
+static inline void
+aga_gpu_watch_power_frame_to_proto (amdgpu::GPUWatch *proto_info,
+                                    const aga_gpu_watch_power_frame_t *frame,
+                                    uint64_t missed)
+{
+    amdgpu::GPUWatchStats *proto_stats;
+    const aga_gpu_watch_power_gpu_t *gpu;
+
+    proto_info->mutable_spec()->set_id(frame->watch_key.id, OBJ_MAX_KEY_LEN);
+    proto_info->mutable_status()->set_missedticks(missed);
+    proto_stats = proto_info->mutable_stats();
+    for (uint32_t i = 0; i < frame->num_gpu; i++) {
+        auto gpu_watch_attr = proto_stats->add_gpuwatchattr();
+
+        gpu = &frame->gpu[i];
+        gpu_watch_attr->set_gpu(gpu->gpu.id, OBJ_MAX_KEY_LEN);
+        for (uint32_t j = 0; j < frame->num_attrs; j++) {
+            auto proto_attr = gpu_watch_attr->add_attr();
+
+            proto_attr->set_id(aga_gpu_watch_attr_id_to_proto(
+                                   frame->attr_id[j]));
+            proto_attr->mutable_value()->set_longval(gpu->val[j]);
+        }
+    }
 }
 
 static inline void

@@ -38,6 +38,8 @@ enum {
     AGA_THREAD_ID_EVENT_MONITOR,
     // GPU field watcher thread
     AGA_THREAD_ID_WATCHER,
+    // GPU watch power tier sampler thread
+    AGA_THREAD_ID_WATCHER_POWER,
 };
 
 }    // namesapce aga

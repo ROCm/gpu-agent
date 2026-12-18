@@ -38,6 +38,7 @@ limitations under the License.
 #include "nic/gpuagent/api/include/aga_gpu_watch.hpp"
 #include "nic/gpuagent/api/gpu_watch.hpp"
 #include "nic/gpuagent/api/aga_state.hpp"
+#include "nic/gpuagent/api/smi/smi_watch.hpp"
 
 static sdk_ret_t
 aga_gpu_watch_api_handle (api_op_t op, aga_obj_key_t *key,
@@ -181,10 +182,10 @@ aga_gpu_watch_subscribe (aga_gpu_watch_subscribe_req_t *req)
     // initialize the client context
     args->client_ctxt->client = req->client;
     args->client_ctxt->client_inactive = false;
-    args->client_ctxt->cond = PTHREAD_COND_INITIALIZER;
-    args->client_ctxt->lock = PTHREAD_MUTEX_INITIALIZER;
     args->client_ctxt->stream = req->stream;
     args->client_ctxt->write_cb = req->write_cb;
+    args->client_ctxt->write_power_cb = req->write_power_cb;
+    args->client_ctxt->write_failed = false;
 
     for (auto i = 0; i < req->num_gpu_watch_ids; i++) {
         args->gpu_watch_ids.push_back(req->gpu_watch_ids[i]);
@@ -195,6 +196,14 @@ aga_gpu_watch_subscribe (aga_gpu_watch_subscribe_req_t *req)
                             aga::AGA_IPC_MSG_ID_GPU_WATCH_SUBSCRIBE, &args,
                             sizeof(args),
                             aga_gpu_watch_subscribe_rsp_cb, &ret);
+    if (unlikely(ret != SDK_RET_OK)) {
+        // the backend did not add the subscriber (e.g. no frame queue)
+        AGA_TRACE_ERR("GPU watch subscribe of client {} rejected, err {}",
+                      req->client, ret());
+        delete args->client_ctxt;
+        delete args;
+        return ret;
+    }
     // post task to api thread to increment the subscriber count
     task_spec.task = AGA_TASK_GPU_WATCH_SUBSCRIBE_ADD;
     task_spec.subscriber_spec.num_gpu_watch_ids = req->num_gpu_watch_ids;
@@ -208,18 +217,14 @@ aga_gpu_watch_subscribe (aga_gpu_watch_subscribe_req_t *req)
                       req->client, (void *)args->client_ctxt);
     }
 
-    /// wait until gRPC client closes the connection and becomes inactive
-    pthread_mutex_lock(&args->client_ctxt->lock);
-    while (args->client_ctxt->client_inactive == false) {
-        pthread_cond_wait(&args->client_ctxt->cond, &args->client_ctxt->lock);
-    }
+    // write this subscriber's frames from this gRPC thread until the backend
+    // releases it (client gone or a write failed)
+    aga::smi_watch_sub_writer_loop(args->client_ctxt);
     AGA_TRACE_INFO("Rcvd signal from backend thread to quit, releasing "
                    "client {} ctxt {}, event stream {}",
                    args->client_ctxt->client.c_str(),
                    (void *)args->client_ctxt,
                    (void *)args->client_ctxt->stream);
-    pthread_mutex_unlock(&args->client_ctxt->lock);
-    pthread_mutex_destroy(&args->client_ctxt->lock);
 
     // free the client context
     delete args->client_ctxt;
